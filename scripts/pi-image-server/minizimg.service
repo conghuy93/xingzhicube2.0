@@ -1,0 +1,16 @@
+[Unit]
+Description=miniZ Image Server (tim & hien thi anh cho miniZdog)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Sua lai user va duong dan cho dung may Pi cua ban
+User=pi
+WorkingDirectory=/home/pi/pi-image-server
+ExecStart=/home/pi/pi-image-server/venv/bin/python /home/pi/pi-image-server/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
