@@ -15,6 +15,7 @@
 #include "radio_player.h"
 #include "weather_vn.h"
 #include "mp3_player.h"
+#include "minitv_player.h"
 #include "webserver_2tft.h"
 #include "qrcode_display.h"
 #include "mcp_server.h"
@@ -95,6 +96,14 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
     esp_timer_handle_t clock_display_timer_ = nullptr;
     bool clock_display_visible_ = false;
 
+    // ── Menu điều hướng bằng Vol+/Vol- ──────────────────────────────────────
+    lv_obj_t* menu_panel_ = nullptr;
+    lv_obj_t* menu_items_[8] = { nullptr };
+    int  menu_count_ = 0;
+    int  menu_index_ = 0;
+    bool menu_visible_ = false;
+    esp_timer_handle_t menu_timeout_timer_ = nullptr;
+
     // ── Moon image (downloaded from Pi server or default) ─────────────────
     lv_obj_t*      clock_moon_img_       = nullptr;  // lv_image widget
     uint8_t*       clock_png_buf_        = nullptr;  // PSRAM buffer for PNG bytes
@@ -108,6 +117,7 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
     // ── SD card ─────────────────────────────────────────────────────────────
     bool sd_card_mounted_ = false;
     Mp3Player* mp3_player_ = nullptr;   // Trình phát MP3 từ thẻ SD
+    MiniTvPlayer* minitv_player_ = nullptr;  // Trình phát video AVI từ thẻ SD
 
     // ══════════════════════════════════════════════════════════════════════
     // Hardware init
@@ -287,6 +297,61 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
         });
         int n = mp3_player_->ScanDirectory(SDCARD_MOUNT_POINT);
         ESP_LOGI(TAG, "SD player sẵn sàng: %d bài hát", n);
+    }
+
+    // Xóa đen toàn bộ panel (dùng trước khi phát video để 2 dải bên không
+    // còn dính emoji/giao diện cũ — video MJPEG 240px căn giữa màn 292px).
+    void ClearPanelBlack() {
+        const int W = DISPLAY_WIDTH;
+        const int ROWS = 16;
+        size_t sz = (size_t)W * ROWS * sizeof(uint16_t);
+        uint16_t* buf = (uint16_t*)heap_caps_malloc(sz, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (!buf) return;
+        memset(buf, 0, sz);
+        for (int y = 0; y < DISPLAY_HEIGHT; y += ROWS) {
+            int h = (y + ROWS <= DISPLAY_HEIGHT) ? ROWS : (DISPLAY_HEIGHT - y);
+            esp_lcd_panel_draw_bitmap(panel_, 0, y, W, y + h, buf);
+        }
+        heap_caps_free(buf);
+    }
+
+    // Khởi tạo trình phát video AVI từ thẻ SD
+    void InitializeMiniTv() {
+        if (!sd_card_mounted_ || minitv_player_) return;
+        minitv_player_ = new MiniTvPlayer(panel_, GetAudioCodec(),
+                                          DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        minitv_player_->SetRepeatMode(MiniTvRepeatMode::REPEAT_ALL);
+        minitv_player_->OnDisplayAcquire([this]() {
+            // Dừng hẳn LVGL để GIF emoji/mặt cảm xúc KHÔNG vẽ đè lên video.
+            if (clock_display_visible_) ShowClockDisplay(false);
+            // QUAN TRỌNG: lvgl_port_lock(0) chờ LVGL hoàn tất flush callback
+            // hiện tại (bao gồm SPI DMA transfer) trước khi stop.
+            // Nếu chỉ gọi lvgl_port_stop() trực tiếp, SPI DMA của emoji đang
+            // vẽ dở vẫn chạy → ClearPanelBlack() đụng độ DMA → crash/assert.
+            lvgl_port_lock(0);
+            lvgl_port_stop();
+            lvgl_port_unlock();
+            // Xóa đen toàn màn — video 240px căn giữa màn 292px, nếu không xóa
+            // thì 2 dải bên vẫn dính emoji cũ (trông như bị che/đơ).
+            ClearPanelBlack();
+        });
+        minitv_player_->OnDisplayRelease([this]() {
+            // Phát xong: bật lại LVGL và vẽ lại toàn màn hình
+            lvgl_port_resume();
+            lvgl_port_lock(0);
+            lv_obj_invalidate(lv_screen_active());
+            lvgl_port_unlock();
+        });
+        minitv_player_->OnTrackChanged([this](const std::string& path) {
+            size_t pos = path.find_last_of("/");
+            std::string name = (pos != std::string::npos) ? path.substr(pos + 1) : path;
+            GetDisplay()->ShowNotification(name);
+        });
+        minitv_player_->OnPlaybackFinished([this]() {
+            if (minitv_player_) minitv_player_->Next();
+        });
+        int n = minitv_player_->ScanDirectory(SDCARD_MOUNT_POINT);
+        ESP_LOGI(TAG, "MiniTV sẵn sàng: %d video", n);
     }
 
     // Liệt kê file ở thư mục gốc thẻ SD (in ra log)
@@ -622,6 +687,133 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
     }
 
     // ══════════════════════════════════════════════════════════════════════
+    // Menu điều hướng bằng Vol+ / Vol- (chọn bằng nút BOOT)
+    // ══════════════════════════════════════════════════════════════════════
+    void CreateMenu() {
+        if (menu_panel_) return;
+        static const char* items[] = {
+            "\xC4\x90\xE1\xBB\x93ng h\xE1\xBB\x93",   // Đồng hồ
+            "Nh\xE1\xBA\xA1c SD",                       // Nhạc SD
+            "Radio",
+            "Video",
+            "T\xE1\xBA\xAFt nh\xE1\xBA\xA1c",           // Tắt nhạc
+            "Tho\xC3\xA1t"                              // Thoát
+        };
+        menu_count_ = sizeof(items) / sizeof(items[0]);
+
+        lvgl_port_lock(0);
+        auto screen = lv_screen_active();
+        menu_panel_ = lv_obj_create(screen);
+        lv_obj_set_size(menu_panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        lv_obj_align(menu_panel_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_bg_color(menu_panel_, lv_color_hex(0x101418), 0);
+        lv_obj_set_style_bg_opa(menu_panel_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(menu_panel_, 0, 0);
+        lv_obj_set_style_radius(menu_panel_, 0, 0);
+        lv_obj_set_scrollbar_mode(menu_panel_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_add_flag(menu_panel_, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t* title = lv_label_create(menu_panel_);
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
+        lv_obj_set_style_text_font(title, &font_vietnamese_16, 0);
+        lv_obj_set_style_text_color(title, lv_color_hex(0x58a6ff), 0);
+        lv_label_set_text(title, "MENU  (Vol +/- ch\xE1\xBB\x8Dn, BOOT OK)");
+
+        for (int i = 0; i < menu_count_; i++) {
+            menu_items_[i] = lv_label_create(menu_panel_);
+            lv_obj_set_width(menu_items_[i], DISPLAY_WIDTH - 40);
+            lv_obj_align(menu_items_[i], LV_ALIGN_TOP_LEFT, 20, 32 + i * 32);
+            lv_obj_set_style_text_font(menu_items_[i], &font_vietnamese_16, 0);
+            lv_obj_set_style_text_color(menu_items_[i], lv_color_hex(0xc9d1d9), 0);
+            lv_obj_set_style_pad_ver(menu_items_[i], 4, 0);
+            lv_obj_set_style_pad_hor(menu_items_[i], 8, 0);
+            lv_obj_set_style_radius(menu_items_[i], 6, 0);
+            lv_label_set_text(menu_items_[i], items[i]);
+        }
+        lvgl_port_unlock();
+
+        // Timer tự ẩn menu sau 10s không thao tác
+        esp_timer_create_args_t targs = {};
+        targs.callback = [](void* arg) {
+            static_cast<XINGZHI_CUBE_2_0TFT_WIFI*>(arg)->ShowMenu(false);
+        };
+        targs.arg = this;
+        targs.name = "menu_to";
+        esp_timer_create(&targs, &menu_timeout_timer_);
+    }
+
+    void UpdateMenuHighlight() {
+        lvgl_port_lock(0);
+        for (int i = 0; i < menu_count_; i++) {
+            if (!menu_items_[i]) continue;
+            if (i == menu_index_) {
+                lv_obj_set_style_bg_opa(menu_items_[i], LV_OPA_COVER, 0);
+                lv_obj_set_style_bg_color(menu_items_[i], lv_color_hex(0x238636), 0);
+                lv_obj_set_style_text_color(menu_items_[i], lv_color_hex(0xffffff), 0);
+            } else {
+                lv_obj_set_style_bg_opa(menu_items_[i], LV_OPA_TRANSP, 0);
+                lv_obj_set_style_text_color(menu_items_[i], lv_color_hex(0xc9d1d9), 0);
+            }
+        }
+        lvgl_port_unlock();
+    }
+
+    void ShowMenu(bool show) {
+        if (!menu_panel_) return;
+        menu_visible_ = show;
+        lvgl_port_lock(0);
+        if (show) lv_obj_remove_flag(menu_panel_, LV_OBJ_FLAG_HIDDEN);
+        else      lv_obj_add_flag(menu_panel_, LV_OBJ_FLAG_HIDDEN);
+        lvgl_port_unlock();
+        if (show) {
+            UpdateMenuHighlight();
+            ArmMenuTimeout();
+        }
+    }
+
+    void ArmMenuTimeout() {
+        if (!menu_timeout_timer_) return;
+        esp_timer_stop(menu_timeout_timer_);
+        esp_timer_start_once(menu_timeout_timer_, 10 * 1000000); // 10s
+    }
+
+    void MenuMove(int dir) {
+        if (!menu_visible_ || menu_count_ == 0) return;
+        menu_index_ = (menu_index_ + dir + menu_count_) % menu_count_;
+        UpdateMenuHighlight();
+        ArmMenuTimeout();
+    }
+
+    void MenuSelect() {
+        if (!menu_visible_) return;
+        int sel = menu_index_;
+        ShowMenu(false);
+        switch (sel) {
+            case 0: ShowClockDisplay(true); break;                 // Đồng hồ
+            case 1: if (mp3_player_) {                              // Nhạc SD
+                        Application::GetInstance().GetAudioService().EnableWakeWordDetection(false);
+                        Application::GetInstance().GetAudioService().SuspendPowerManagement();
+                        mp3_player_->PlayAt(0);
+                    } break;
+            case 2: if (!radio_mode_) StartRadio(0); break;        // Radio
+            case 3: if (minitv_player_) {                          // Video
+                        Application::GetInstance().GetAudioService().EnableWakeWordDetection(false);
+                        Application::GetInstance().GetAudioService().SuspendPowerManagement();
+                        minitv_player_->PlayAt(0);
+                    } break;
+            case 4:                                                // Tắt nhạc
+                StreamPlayer_Stop();
+                if (mp3_player_) mp3_player_->Stop();
+                if (minitv_player_) minitv_player_->Stop();
+                if (radio_mode_) StopRadio();
+                Application::GetInstance().GetAudioService().ResumePowerManagement();
+                Application::GetInstance().GetAudioService().EnableWakeWordDetection(true);
+                break;
+            default: break;                                        // Thoát
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
     // Radio online
     // ══════════════════════════════════════════════════════════════════════
     void StartRadio(int station_index = 0) {
@@ -829,6 +1021,11 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
         boot_button_.OnClick([this]() {
             power_save_timer_->WakeUp();
 
+            // Nếu menu đang mở → chọn mục hiện tại
+            if (menu_visible_) {
+                MenuSelect();
+                return;
+            }
             // If clock visible → hide it
             if (clock_display_visible_) {
                 ShowClockDisplay(false);
@@ -858,13 +1055,9 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
 
         boot_button_.OnDoubleClick([this]() {
             power_save_timer_->WakeUp();
-            // Double-click: toggle radio (start station 0 or stop)
-            if (radio_mode_) {
-                StopRadio();
-            } else {
-                if (stream_music_mode_) StopStreamMusic();
-                StartRadio(0);
-            }
+            // Double-click: mở/đóng MENU điều hướng bằng Vol+/Vol-
+            if (clock_display_visible_) ShowClockDisplay(false);
+            ShowMenu(!menu_visible_);
         });
     }
 
@@ -987,6 +1180,47 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
             }
         );
 
+        // Phát video AVI từ thẻ SD
+        mcp.AddTool(
+            "self.sdcard.video",
+            "Phát video AVI từ thẻ SD. action: play/stop/next/previous. "
+            "index: số thứ tự video (0-N).",
+            PropertyList({
+                Property("action", kPropertyTypeString, std::string("play")),
+                Property("index",  kPropertyTypeInteger, -1),
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                if (!minitv_player_) return std::string("Thẻ SD chưa sẵn sàng hoặc không có video AVI");
+                std::string action = "play";
+                try { action = props["action"].value<std::string>(); } catch(...) {}
+                int index = -1;
+                try { index = props["index"].value<int>(); } catch(...) {}
+
+                if (action == "stop") {
+                    minitv_player_->Stop();
+                    Application::GetInstance().GetAudioService().ResumePowerManagement();
+                    Application::GetInstance().GetAudioService().EnableWakeWordDetection(true);
+                    return std::string("Đã dừng video");
+                }
+                if (action == "next")     { minitv_player_->Next();     return std::string("Video tiếp"); }
+                if (action == "previous") { minitv_player_->Previous(); return std::string("Video trước"); }
+
+                int total = minitv_player_->GetPlaylistSize();
+                if (total <= 0) return std::string("Không có file AVI/MJPEG nào trong thẻ SD");
+                if (index < 0) index = 0;
+                if (index >= total) index = total - 1;
+                // Dừng các phát khác
+                StreamPlayer_Stop();
+                if (mp3_player_) mp3_player_->Stop();
+                if (radio_mode_) StopRadio();
+                Application::GetInstance().GetAudioService().EnableWakeWordDetection(false);
+                Application::GetInstance().GetAudioService().SuspendPowerManagement();
+                bool ok = minitv_player_->PlayAt(index);
+                if (!ok) return std::string("Lỗi phát video");
+                return std::string("Đang phát: ") + minitv_player_->GetVideoName(index);
+            }
+        );
+
         ESP_LOGI(TAG, "QR MCP tools registered");
     }
     void StartServices() {
@@ -997,6 +1231,7 @@ class XINGZHI_CUBE_2_0TFT_WIFI : public WifiBoard {private:
         RadioPlayer_Init(GetAudioCodec());
         WeatherVn_Start(21.0285, 105.8542, "Hà Nội");
         InitializeSdPlayer();   // Trình phát MP3 từ thẻ SD
+        InitializeMiniTv();     // Trình phát video AVI từ thẻ SD
 
         // Start control webserver
         robot_webserver_ = webserver_2tft_start();
@@ -1087,6 +1322,16 @@ public:
         // Clock overlay — create now, show on demand
         CreateClockDisplay();
         StartClockDisplayTimer();
+        CreateMenu();
+        // Vol+/Vol- điều hướng menu (nếu menu đang mở), ngược lại chỉnh âm lượng
+        power_manager_->OnVolumeUp([this]() -> bool {
+            if (menu_visible_) { MenuMove(+1); return true; }
+            return false;
+        });
+        power_manager_->OnVolumeDown([this]() -> bool {
+            if (menu_visible_) { MenuMove(-1); return true; }
+            return false;
+        });
         SetBoardInstance();  // expose pointer cho C interface (webserver)
     }
 
@@ -1175,6 +1420,32 @@ public:
         Application::GetInstance().GetAudioService().EnableWakeWordDetection(true);
     }
     void SdMp3Next() { if (mp3_player_) mp3_player_->Next(); }
+
+    // ── Video AVI cho webserver ─────────────────────────────────────────────
+    int  SdVideoCount()  { return minitv_player_ ? minitv_player_->GetPlaylistSize() : 0; }
+    const char* SdVideoName(int i) {
+        static std::string s;
+        if (!minitv_player_) return "";
+        s = minitv_player_->GetVideoName(i);
+        return s.c_str();
+    }
+    void SdVideoPlay(int i) {
+        if (!minitv_player_ || minitv_player_->GetPlaylistSize() <= 0) return;
+        StreamPlayer_Stop();
+        if (mp3_player_) mp3_player_->Stop();
+        if (radio_mode_) StopRadio();
+        if (i < 0) i = 0;
+        if (i >= minitv_player_->GetPlaylistSize()) i = minitv_player_->GetPlaylistSize() - 1;
+        Application::GetInstance().GetAudioService().EnableWakeWordDetection(false);
+        Application::GetInstance().GetAudioService().SuspendPowerManagement();
+        minitv_player_->PlayAt(i);
+    }
+    void SdVideoStop() {
+        if (minitv_player_) minitv_player_->Stop();
+        Application::GetInstance().GetAudioService().ResumePowerManagement();
+        Application::GetInstance().GetAudioService().EnableWakeWordDetection(true);
+    }
+    void SdVideoNext() { if (minitv_player_) minitv_player_->Next(); }
 };  // end class XINGZHI_CUBE_2_0TFT_WIFI
 
 DECLARE_BOARD(XINGZHI_CUBE_2_0TFT_WIFI);
@@ -1214,6 +1485,23 @@ void Board2tft_SdMp3Stop(void) {
 }
 void Board2tft_SdMp3Next(void) {
     if (g_board_2tft_ptr) g_board_2tft_ptr->SdMp3Next();
+}
+
+// ── Video AVI ─────────────────────────────────────────────────────────────
+int Board2tft_SdVideoCount(void) {
+    return g_board_2tft_ptr ? g_board_2tft_ptr->SdVideoCount() : 0;
+}
+const char* Board2tft_SdVideoName(int index) {
+    return g_board_2tft_ptr ? g_board_2tft_ptr->SdVideoName(index) : "";
+}
+void Board2tft_SdVideoPlay(int index) {
+    if (g_board_2tft_ptr) g_board_2tft_ptr->SdVideoPlay(index);
+}
+void Board2tft_SdVideoStop(void) {
+    if (g_board_2tft_ptr) g_board_2tft_ptr->SdVideoStop();
+}
+void Board2tft_SdVideoNext(void) {
+    if (g_board_2tft_ptr) g_board_2tft_ptr->SdVideoNext();
 }
 
 } // extern "C"
